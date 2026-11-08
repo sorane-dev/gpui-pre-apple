@@ -9,7 +9,7 @@ use cocoa::{
 };
 use gpui::{
     AtlasTextureId, Background, Bounds, ContentMask, DevicePixels, PaintSurface, Path, Point,
-    PrimitiveBatch, ScaledPixels, Scene, Size, TexturedQuad, point, size,
+    PrimitiveBatch, ScaledPixels, Scene, Size, TexturedMesh, TexturedQuad, point, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
@@ -128,6 +128,7 @@ pub struct MetalRenderer {
     polychrome_sprites_pipeline_state: metal::RenderPipelineState,
     surfaces_pipeline_state: metal::RenderPipelineState,
     textured_quads_pipeline_state: metal::RenderPipelineState,
+    textured_meshes_pipeline_state: metal::RenderPipelineState,
     /// The textures of the offscreen passes (by `OffscreenId`), kept from frame to frame while their size is the same.
     offscreen_textures: HashMap<u32, metal::Texture>,
     unit_vertices: metal::Buffer,
@@ -337,6 +338,15 @@ impl MetalRenderer {
             MTLPixelFormat::BGRA8Unorm,
         );
 
+        let textured_meshes_pipeline_state = build_premultiplied_pipeline_state(
+            &device,
+            &library,
+            "textured_meshes",
+            "textured_mesh_vertex",
+            "textured_mesh_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        );
+
         let command_queue = device.new_command_queue();
         let sprite_atlas = Arc::new(MetalAtlas::new(device.clone(), is_apple_gpu));
         let core_video_texture_cache =
@@ -359,6 +369,7 @@ impl MetalRenderer {
             polychrome_sprites_pipeline_state,
             surfaces_pipeline_state,
             textured_quads_pipeline_state,
+            textured_meshes_pipeline_state,
             offscreen_textures: HashMap::new(),
             unit_vertices,
             instance_buffer_pool,
@@ -821,6 +832,9 @@ impl MetalRenderer {
                     viewport_size,
                     command_encoder,
                 ),
+                PrimitiveBatch::TexturedMeshes(range) => {
+                    self.draw_textured_meshes(&scene.textured_meshes[range], viewport_size, command_encoder)
+                }
                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
             }
         }
@@ -828,6 +842,82 @@ impl MetalRenderer {
         command_encoder.end_encoding();
 
         Ok(())
+    }
+
+    fn draw_textured_meshes(
+        &self,
+        meshes: &[TexturedMesh],
+        viewport_size: Size<DevicePixels>,
+        command_encoder: &metal::RenderCommandEncoderRef,
+    ) {
+        #[repr(C)]
+        struct Uniforms {
+            columns: [f32; 16],
+            content_mask: [f32; 4],
+            opacity: f32,
+            shade: f32,
+            flags: u32,
+            pad: u32,
+        }
+        command_encoder.set_render_pipeline_state(&self.textured_meshes_pipeline_state);
+        for mesh in meshes {
+            // A texture that was not painted in this frame draws nothing.
+            let Some(texture) = self.offscreen_textures.get(&mesh.texture.0) else {
+                continue;
+            };
+            let options = MTLResourceOptions::StorageModeShared;
+            let vertices = self.device.new_buffer_with_data(
+                mesh.vertices.as_ptr() as *const c_void,
+                mem::size_of_val(mesh.vertices.as_slice()) as u64,
+                options,
+            );
+            let indices = self.device.new_buffer_with_data(
+                mesh.indices.as_ptr() as *const c_void,
+                mem::size_of_val(mesh.indices.as_slice()) as u64,
+                options,
+            );
+            let mask = mesh.content_mask.bounds;
+            let uniforms = Uniforms {
+                columns: mesh.transform,
+                content_mask: [mask.origin.x.0, mask.origin.y.0, mask.size.width.0, mask.size.height.0],
+                opacity: mesh.opacity,
+                shade: mesh.shade,
+                flags: mesh.flags,
+                pad: 0,
+            };
+            command_encoder.set_vertex_buffer(0, Some(&vertices), 0);
+            command_encoder.set_vertex_bytes(
+                1,
+                mem::size_of::<Uniforms>() as u64,
+                &uniforms as *const Uniforms as *const _,
+            );
+            command_encoder.set_vertex_bytes(
+                2,
+                mem::size_of_val(&viewport_size) as u64,
+                &viewport_size as *const Size<DevicePixels> as *const _,
+            );
+            command_encoder.set_fragment_bytes(
+                1,
+                mem::size_of::<Uniforms>() as u64,
+                &uniforms as *const Uniforms as *const _,
+            );
+            command_encoder.set_fragment_texture(0, Some(texture));
+            // A front triangle is clockwise on the screen, as Metal's default.
+            command_encoder.set_front_facing_winding(metal::MTLWinding::Clockwise);
+            command_encoder.set_cull_mode(if mesh.flags & TexturedQuad::CULL_BACK != 0 {
+                metal::MTLCullMode::Back
+            } else {
+                metal::MTLCullMode::None
+            });
+            command_encoder.draw_indexed_primitives(
+                metal::MTLPrimitiveType::Triangle,
+                mesh.indices.len() as u64,
+                metal::MTLIndexType::UInt32,
+                &indices,
+                0,
+            );
+        }
+        command_encoder.set_cull_mode(metal::MTLCullMode::None);
     }
 
     fn draw_textured_quads(
