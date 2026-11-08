@@ -899,6 +899,88 @@ fragment float4 surface_fragment(SurfaceFragmentInput input [[stage_in]],
   return ycbcrToRGBTransform * ycbcr;
 }
 
+// Added by ibis inc. for ibisOffice (2026-11-08): an offscreen texture drawn through a 4x4 transform (see
+// `gpui::TexturedQuad`, 144 bytes per instance, written as it is by the CPU).
+struct TexturedQuadInstance {
+  uint order;
+  uint texture;
+  float opacity;
+  uint flags;
+  float4 bounds;        // x, y, width, height of the rectangle on the plane z = 0, in device pixels
+  float4 content_mask;  // x, y, width, height
+  float4 uv;            // left, top, width, height in 0..1 of the texture
+  float4 column0;       // the transform, column-major
+  float4 column1;
+  float4 column2;
+  float4 column3;
+  float4 screen_bounds; // unused here
+};
+
+struct TexturedQuadVertexOutput {
+  float4 position [[position]];
+  float2 texture_position;
+  float4 mask [[flat]];
+  float opacity [[flat]];
+};
+
+// The homogeneous screen position (x, y, z, w) of a point of the rectangle's plane.
+static float4 textured_quad_clip(TexturedQuadInstance quad, float2 plane_position) {
+  return quad.column0 * plane_position.x + quad.column1 * plane_position.y +
+         quad.column3;
+}
+
+vertex TexturedQuadVertexOutput textured_quad_vertex(
+    uint unit_vertex_id [[vertex_id]], uint quad_id [[instance_id]],
+    constant float2 *unit_vertices [[buffer(0)]],
+    constant TexturedQuadInstance *quads [[buffer(1)]],
+    constant Size_DevicePixels *viewport_size [[buffer(2)]]) {
+  float2 unit_vertex = unit_vertices[unit_vertex_id];
+  TexturedQuadInstance quad = quads[quad_id];
+  float2 origin = quad.bounds.xy;
+  float2 extent = quad.bounds.zw;
+  float4 clip = textured_quad_clip(quad, origin + unit_vertex * extent);
+  float2 viewport = float2(viewport_size->width, viewport_size->height);
+  // Pixels (x / w, y / w) to normalized device coordinates, kept homogeneous so that the hardware
+  // interpolates the texture with perspective. The depth makes the hardware cut at w = 0.001 (the plane
+  // of the eye); there is no depth test.
+  float4 position = float4(clip.x * 2.0 / viewport.x - clip.w,
+                           clip.w - clip.y * 2.0 / viewport.y,
+                           clip.w - 0.001, clip.w);
+  if ((quad.flags & 1u) != 0u) {
+    // Cull the back face: the winding of the rectangle's corners on the screen.
+    float4 c0 = textured_quad_clip(quad, origin);
+    float4 c1 = textured_quad_clip(quad, origin + float2(extent.x, 0.0));
+    float4 c2 = textured_quad_clip(quad, origin + float2(0.0, extent.y));
+    if (c0.w > 0.001 && c1.w > 0.001 && c2.w > 0.001) {
+      float2 p0 = c0.xy / c0.w;
+      float2 p1 = c1.xy / c1.w;
+      float2 p2 = c2.xy / c2.w;
+      float area = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
+      if (area < 0.0) {
+        position = float4(2.0, 2.0, 2.0, 1.0);
+      }
+    }
+  }
+  return TexturedQuadVertexOutput{position,
+                                  quad.uv.xy + unit_vertex * quad.uv.zw,
+                                  quad.content_mask, quad.opacity};
+}
+
+fragment float4 textured_quad_fragment(
+    TexturedQuadVertexOutput input [[stage_in]],
+    texture2d<float> offscreen_texture [[texture(0)]]) {
+  float2 pixel = input.position.xy;
+  if (pixel.x < input.mask.x || pixel.y < input.mask.y ||
+      pixel.x >= input.mask.x + input.mask.z ||
+      pixel.y >= input.mask.y + input.mask.w) {
+    discard_fragment();
+  }
+  constexpr sampler texture_sampler(mag_filter::linear, min_filter::linear,
+                                    address::clamp_to_edge);
+  // The pass holds premultiplied colors.
+  return offscreen_texture.sample(texture_sampler, input.texture_position) * input.opacity;
+}
+
 float4 hsla_to_rgba(Hsla hsla) {
   float h = hsla.h * 6.0; // Now, it's an angle but scaled in [0, 6) range
   float s = hsla.s;

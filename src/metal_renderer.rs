@@ -1,3 +1,4 @@
+// Modified by ibis inc. for ibisOffice (2026-11-08): offscreen passes and textured quads (a texture drawn through a 4x4 transform).
 use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block::ConcreteBlock;
@@ -8,7 +9,7 @@ use cocoa::{
 };
 use gpui::{
     AtlasTextureId, Background, Bounds, ContentMask, DevicePixels, PaintSurface, Path, Point,
-    PrimitiveBatch, ScaledPixels, Scene, Size, point, size,
+    PrimitiveBatch, ScaledPixels, Scene, Size, TexturedQuad, point, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
@@ -25,7 +26,7 @@ use metal::{
 use objc::{self, msg_send, sel, sel_impl};
 use parking_lot::Mutex;
 
-use std::{cell::Cell, ffi::c_void, mem, mem::MaybeUninit, ops::Range, ptr, slice, sync::Arc};
+use std::{cell::Cell, collections::HashMap, ffi::c_void, mem, mem::MaybeUninit, ops::Range, ptr, slice, sync::Arc};
 
 // Exported to metal
 pub(crate) type PointF = gpui::Point<f32>;
@@ -126,6 +127,9 @@ pub struct MetalRenderer {
     monochrome_sprites_pipeline_state: metal::RenderPipelineState,
     polychrome_sprites_pipeline_state: metal::RenderPipelineState,
     surfaces_pipeline_state: metal::RenderPipelineState,
+    textured_quads_pipeline_state: metal::RenderPipelineState,
+    /// The textures of the offscreen passes (by `OffscreenId`), kept from frame to frame while their size is the same.
+    offscreen_textures: HashMap<u32, metal::Texture>,
     unit_vertices: metal::Buffer,
     #[allow(clippy::arc_with_non_send_sync)]
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
@@ -324,6 +328,15 @@ impl MetalRenderer {
             MTLPixelFormat::BGRA8Unorm,
         );
 
+        let textured_quads_pipeline_state = build_premultiplied_pipeline_state(
+            &device,
+            &library,
+            "textured_quads",
+            "textured_quad_vertex",
+            "textured_quad_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        );
+
         let command_queue = device.new_command_queue();
         let sprite_atlas = Arc::new(MetalAtlas::new(device.clone(), is_apple_gpu));
         let core_video_texture_cache =
@@ -345,6 +358,8 @@ impl MetalRenderer {
             monochrome_sprites_pipeline_state,
             polychrome_sprites_pipeline_state,
             surfaces_pipeline_state,
+            textured_quads_pipeline_state,
+            offscreen_textures: HashMap::new(),
             unit_vertices,
             instance_buffer_pool,
             sprite_atlas,
@@ -498,6 +513,47 @@ impl MetalRenderer {
             &self.instance_buffer_pool,
             self.is_unified_memory,
         );
+        let command_buffer = self.command_queue.new_command_buffer().to_owned();
+
+        // The offscreen passes first, each to its own texture (in the order they were painted, so a pass can
+        // draw the textures of the ones before it).
+        let mut used_textures = Vec::new();
+        let mut path_texture_resized = false;
+        for pass in &scene.offscreens {
+            if pass.size.width.0 <= 0 || pass.size.height.0 <= 0 {
+                continue;
+            }
+            let target = self.offscreen_texture(pass.id.0, pass.size);
+            used_textures.push(pass.id.0);
+            // Paths are rasterized to an intermediate texture of the size of the target.
+            if !pass.scene.paths.is_empty() {
+                let current = self
+                    .path_intermediate_texture
+                    .as_ref()
+                    .map(|t| (t.width(), t.height()));
+                if current != Some((pass.size.width.0 as u64, pass.size.height.0 as u64)) {
+                    self.update_path_intermediate_textures(pass.size);
+                    path_texture_resized = true;
+                }
+            }
+            let bindings = write_instances(&pass.scene, &mut writer)
+                .context("offscreen pass too large")?;
+            self.encode_scene(
+                &command_buffer,
+                &pass.scene,
+                &bindings,
+                &mut writer,
+                &target,
+                pass.size,
+                metal::MTLClearColor::new(0., 0., 0., 0.),
+            )?;
+        }
+        self.offscreen_textures
+            .retain(|id, _| used_textures.contains(id));
+        if path_texture_resized {
+            self.update_path_intermediate_textures(viewport_size);
+        }
+
         let instance_bindings = write_instances(scene, &mut writer).with_context(|| {
             format!(
                 "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
@@ -510,12 +566,15 @@ impl MetalRenderer {
                 scene.surfaces.len(),
             )
         })?;
-        let command_buffer = self.draw_primitives_to_texture(
+        let alpha = if self.opaque { 1. } else { 0. };
+        self.encode_scene(
+            &command_buffer,
             scene,
             &instance_bindings,
             &mut writer,
             texture,
             viewport_size,
+            metal::MTLClearColor::new(0., 0., 0., alpha),
         )?;
 
         let instance_buffer_pool = self.instance_buffer_pool.clone();
@@ -655,23 +714,40 @@ impl MetalRenderer {
         })
     }
 
-    fn draw_primitives_to_texture(
+    /// The texture of an offscreen pass of `size`: the one it had last frame, or a new one.
+    fn offscreen_texture(&mut self, id: u32, size: Size<DevicePixels>) -> metal::Texture {
+        let (width, height) = (size.width.0 as u64, size.height.0 as u64);
+        if let Some(texture) = self.offscreen_textures.get(&id) {
+            if texture.width() == width && texture.height() == height {
+                return texture.clone();
+            }
+        }
+        let descriptor = metal::TextureDescriptor::new();
+        descriptor.set_width(width);
+        descriptor.set_height(height);
+        descriptor.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
+        descriptor.set_usage(metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead);
+        descriptor.set_storage_mode(metal::MTLStorageMode::Private);
+        let texture = self.device.new_texture(&descriptor);
+        self.offscreen_textures.insert(id, texture.clone());
+        texture
+    }
+
+    fn encode_scene(
         &mut self,
+        command_buffer: &metal::CommandBufferRef,
         scene: &Scene,
         instance_bindings: &InstanceBindings,
         writer: &mut InstanceBufferWriter,
         texture: &metal::TextureRef,
         viewport_size: Size<DevicePixels>,
-    ) -> Result<metal::CommandBuffer> {
-        let command_queue = self.command_queue.clone();
-        let command_buffer = command_queue.new_command_buffer();
-        let alpha = if self.opaque { 1. } else { 0. };
-
+        clear_color: metal::MTLClearColor,
+    ) -> Result<()> {
         let mut command_encoder = new_command_encoder_for_texture(
             command_buffer,
             texture,
             viewport_size,
-            Some(metal::MTLClearColor::new(0., 0., 0., alpha)),
+            Some(clear_color),
         );
 
         for batch in scene.batches() {
@@ -738,13 +814,59 @@ impl MetalRenderer {
                     viewport_size,
                     command_encoder,
                 ),
+                PrimitiveBatch::TexturedQuads(range) => self.draw_textured_quads(
+                    &scene.textured_quads[range.clone()],
+                    range.start,
+                    instance_bindings,
+                    viewport_size,
+                    command_encoder,
+                ),
                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
             }
         }
 
         command_encoder.end_encoding();
 
-        Ok(command_buffer.to_owned())
+        Ok(())
+    }
+
+    fn draw_textured_quads(
+        &self,
+        quads: &[TexturedQuad],
+        first_quad: usize,
+        instance_bindings: &InstanceBindings,
+        viewport_size: Size<DevicePixels>,
+        command_encoder: &metal::RenderCommandEncoderRef,
+    ) {
+        if quads.is_empty() {
+            return;
+        }
+        command_encoder.set_render_pipeline_state(&self.textured_quads_pipeline_state);
+        command_encoder.set_vertex_buffer(0, Some(&self.unit_vertices), 0);
+        command_encoder.set_vertex_buffer(
+            1,
+            Some(&instance_bindings.textured_quads.buffer),
+            instance_bindings.textured_quads.offset as u64,
+        );
+        command_encoder.set_vertex_bytes(
+            2,
+            mem::size_of_val(&viewport_size) as u64,
+            &viewport_size as *const Size<DevicePixels> as *const _,
+        );
+        for (index, quad) in quads.iter().enumerate() {
+            // A texture that was not painted in this frame draws nothing.
+            let Some(texture) = self.offscreen_textures.get(&quad.texture.0) else {
+                continue;
+            };
+            command_encoder.set_fragment_texture(0, Some(texture));
+            command_encoder.draw_primitives_instanced_base_instance(
+                metal::MTLPrimitiveType::Triangle,
+                0,
+                6,
+                1,
+                (first_quad + index) as u64,
+            );
+        }
     }
 
     fn draw_paths_to_intermediate(
@@ -1307,6 +1429,41 @@ fn build_pipeline_state(
         .expect("could not create render pipeline state")
 }
 
+/// A pipeline for shaders that give premultiplied colors (the textures of the offscreen passes).
+fn build_premultiplied_pipeline_state(
+    device: &metal::DeviceRef,
+    library: &metal::LibraryRef,
+    label: &str,
+    vertex_fn_name: &str,
+    fragment_fn_name: &str,
+    pixel_format: metal::MTLPixelFormat,
+) -> metal::RenderPipelineState {
+    let vertex_fn = library
+        .get_function(vertex_fn_name, None)
+        .expect("error locating vertex function");
+    let fragment_fn = library
+        .get_function(fragment_fn_name, None)
+        .expect("error locating fragment function");
+
+    let descriptor = metal::RenderPipelineDescriptor::new();
+    descriptor.set_label(label);
+    descriptor.set_vertex_function(Some(vertex_fn.as_ref()));
+    descriptor.set_fragment_function(Some(fragment_fn.as_ref()));
+    let color_attachment = descriptor.color_attachments().object_at(0).unwrap();
+    color_attachment.set_pixel_format(pixel_format);
+    color_attachment.set_blending_enabled(true);
+    color_attachment.set_rgb_blend_operation(metal::MTLBlendOperation::Add);
+    color_attachment.set_alpha_blend_operation(metal::MTLBlendOperation::Add);
+    color_attachment.set_source_rgb_blend_factor(metal::MTLBlendFactor::One);
+    color_attachment.set_source_alpha_blend_factor(metal::MTLBlendFactor::One);
+    color_attachment.set_destination_rgb_blend_factor(metal::MTLBlendFactor::OneMinusSourceAlpha);
+    color_attachment.set_destination_alpha_blend_factor(metal::MTLBlendFactor::OneMinusSourceAlpha);
+
+    device
+        .new_render_pipeline_state(&descriptor)
+        .expect("could not create render pipeline state")
+}
+
 fn build_path_sprite_pipeline_state(
     device: &metal::DeviceRef,
     library: &metal::LibraryRef,
@@ -1393,6 +1550,7 @@ struct InstanceBindings {
     monochrome_sprites: InstanceBinding,
     polychrome_sprites: InstanceBinding,
     surfaces: InstanceBinding,
+    textured_quads: InstanceBinding,
 }
 
 fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<InstanceBindings> {
@@ -1406,6 +1564,7 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
             bounds: surface.bounds,
             content_mask: surface.content_mask,
         }))?,
+        textured_quads: writer.write(&scene.textured_quads)?,
     })
 }
 
