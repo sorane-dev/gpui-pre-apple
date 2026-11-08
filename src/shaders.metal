@@ -900,12 +900,16 @@ fragment float4 surface_fragment(SurfaceFragmentInput input [[stage_in]],
 }
 
 // Added by ibis inc. for ibisOffice (2026-11-08): an offscreen texture drawn through a 4x4 transform (see
-// `gpui::TexturedQuad`, 144 bytes per instance, written as it is by the CPU).
+// `gpui::TexturedQuad`, 160 bytes per instance, written as it is by the CPU).
 struct TexturedQuadInstance {
   uint order;
   uint texture;
   float opacity;
   uint flags;
+  float shade;          // multiplies the colors
+  float shade_pad0;
+  float shade_pad1;
+  float shade_pad2;
   float4 bounds;        // x, y, width, height of the rectangle on the plane z = 0, in device pixels
   float4 content_mask;  // x, y, width, height
   float4 uv;            // left, top, width, height in 0..1 of the texture
@@ -921,6 +925,7 @@ struct TexturedQuadVertexOutput {
   float2 texture_position;
   float4 mask [[flat]];
   float opacity [[flat]];
+  float shade [[flat]];
 };
 
 // The homogeneous screen position (x, y, z, w) of a point of the rectangle's plane.
@@ -963,7 +968,7 @@ vertex TexturedQuadVertexOutput textured_quad_vertex(
   }
   return TexturedQuadVertexOutput{position,
                                   quad.uv.xy + unit_vertex * quad.uv.zw,
-                                  quad.content_mask, quad.opacity};
+                                  quad.content_mask, quad.opacity, quad.shade};
 }
 
 fragment float4 textured_quad_fragment(
@@ -978,7 +983,8 @@ fragment float4 textured_quad_fragment(
   constexpr sampler texture_sampler(mag_filter::linear, min_filter::linear,
                                     address::clamp_to_edge);
   // The pass holds premultiplied colors.
-  return offscreen_texture.sample(texture_sampler, input.texture_position) * input.opacity;
+  float4 color = offscreen_texture.sample(texture_sampler, input.texture_position);
+  return float4(color.rgb * input.shade, color.a) * input.opacity;
 }
 
 float4 hsla_to_rgba(Hsla hsla) {
