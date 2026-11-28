@@ -988,54 +988,42 @@ fragment float4 textured_quad_fragment(
 }
 
 // Added by ibis inc. for ibisOffice (2026-11-09): an offscreen texture drawn on a triangle mesh through a 4x4 transform (see
-// `gpui::TexturedMesh`); the vertices are 32 bytes (`gpui::MeshVertex`), the triangles come as indices.
-struct MeshVertexIn {
-  packed_float3 position;
-  float pad0;
+// `gpui::TexturedMesh`); batched into clip-space vertices so consecutive meshes sharing a texture draw in one call.
+struct BatchedMeshVertexIn {
+  float4 clip;
   float2 uv;
-  float2 pad1;
-};
-
-struct TexturedMeshUniforms {
-  float4 column0;
-  float4 column1;
-  float4 column2;
-  float4 column3;
-  float4 content_mask;  // x, y, width, height
   float opacity;
   float shade;
-  uint flags;
-  uint pad;
+  float4 content_mask;  // x, y, width, height
 };
 
 struct TexturedMeshVertexOutput {
   float4 position [[position]];
   float2 texture_position;
+  float4 content_mask [[flat]];
+  float opacity [[flat]];
+  float shade [[flat]];
 };
 
 vertex TexturedMeshVertexOutput textured_mesh_vertex(
     uint vertex_id [[vertex_id]],
-    constant MeshVertexIn *vertices [[buffer(0)]],
-    constant TexturedMeshUniforms *uniforms [[buffer(1)]],
-    constant Size_DevicePixels *viewport_size [[buffer(2)]]) {
-  MeshVertexIn v = vertices[vertex_id];
-  float3 position3 = float3(v.position);
-  float4 clip = uniforms->column0 * position3.x + uniforms->column1 * position3.y +
-                uniforms->column2 * position3.z + uniforms->column3;
+    constant BatchedMeshVertexIn *vertices [[buffer(0)]],
+    constant Size_DevicePixels *viewport_size [[buffer(1)]]) {
+  BatchedMeshVertexIn v = vertices[vertex_id];
   float2 viewport = float2(viewport_size->width, viewport_size->height);
+  float4 clip = v.clip;
   // As for the textured quads: homogeneous, cut at w = 0.001.
   float4 position = float4(clip.x * 2.0 / viewport.x - clip.w,
                            clip.w - clip.y * 2.0 / viewport.y,
                            clip.w - 0.001, clip.w);
-  return TexturedMeshVertexOutput{position, v.uv};
+  return TexturedMeshVertexOutput{position, v.uv, v.content_mask, v.opacity, v.shade};
 }
 
 fragment float4 textured_mesh_fragment(
     TexturedMeshVertexOutput input [[stage_in]],
-    constant TexturedMeshUniforms *uniforms [[buffer(1)]],
     texture2d<float> offscreen_texture [[texture(0)]]) {
   float2 pixel = input.position.xy;
-  float4 mask = uniforms->content_mask;
+  float4 mask = input.content_mask;
   if (pixel.x < mask.x || pixel.y < mask.y || pixel.x >= mask.x + mask.z ||
       pixel.y >= mask.y + mask.w) {
     discard_fragment();
@@ -1043,7 +1031,7 @@ fragment float4 textured_mesh_fragment(
   constexpr sampler texture_sampler(mag_filter::linear, min_filter::linear,
                                     address::clamp_to_edge);
   float4 color = offscreen_texture.sample(texture_sampler, input.texture_position);
-  return float4(color.rgb * uniforms->shade, color.a) * uniforms->opacity;
+  return float4(color.rgb * input.shade, color.a) * input.opacity;
 }
 
 float4 hsla_to_rgba(Hsla hsla) {
