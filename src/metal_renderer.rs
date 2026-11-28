@@ -1014,12 +1014,16 @@ impl MetalRenderer {
             mem::size_of_val(&viewport_size) as u64,
             &viewport_size as *const Size<DevicePixels> as *const _,
         );
+        let mut last_texture: Option<u32> = None;
         for (index, quad) in quads.iter().enumerate() {
             // A texture that was not painted in this frame draws nothing.
             let Some(texture) = self.offscreen_textures.get(&quad.texture.0) else {
                 continue;
             };
-            command_encoder.set_fragment_texture(0, Some(texture));
+            if last_texture != Some(quad.texture.0) {
+                command_encoder.set_fragment_texture(0, Some(texture));
+                last_texture = Some(quad.texture.0);
+            }
             command_encoder.draw_primitives_instanced_base_instance(
                 metal::MTLPrimitiveType::Triangle,
                 0,
