@@ -244,6 +244,12 @@ impl MetalRenderer {
         // https://developer.apple.com/documentation/metal/mtlgpufamily
         let is_apple_gpu = device.supports_family(MTLGPUFamily::Apple1);
 
+        // Modified by ibis inc. (ibisOffice #323): the biggest texture the device takes is said to the application, which makes no image over it. Metal's feature
+        // set tables: 16384 pixels a side for the Apple3 family and later (A9 and on, every Apple silicon Mac) and the Macs' GPUs; 8192 for Apple1 and Apple2.
+        // https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf
+        let max_texture_size = if is_apple_gpu && !device.supports_family(MTLGPUFamily::Apple3) { 8192 } else { 16384 };
+        gpui::gpu_memory::set_max_texture_size(max_texture_size);
+
         let unit_vertices = [
             to_float2_bits(point(0., 0.)),
             to_float2_bits(point(1., 0.)),
