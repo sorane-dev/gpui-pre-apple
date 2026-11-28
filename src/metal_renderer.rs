@@ -138,6 +138,7 @@ pub struct MetalRenderer {
     core_video_texture_cache: core_video::metal_texture_cache::CVMetalTextureCache,
     path_intermediate_texture: Option<metal::Texture>,
     path_intermediate_msaa_texture: Option<metal::Texture>,
+    path_intermediate_cache: HashMap<(i32, i32), (metal::Texture, Option<metal::Texture>)>,
     path_sample_count: u32,
     /// Offscreen render target reused across `render_scene` calls when
     /// rendering headlessly without reading pixels back.
@@ -383,6 +384,7 @@ impl MetalRenderer {
             core_video_texture_cache,
             path_intermediate_texture: None,
             path_intermediate_msaa_texture: None,
+            path_intermediate_cache: HashMap::new(),
             path_sample_count: PATH_SAMPLE_COUNT,
             #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
             headless_render_target: None,
@@ -434,6 +436,25 @@ impl MetalRenderer {
         if size.width.0 <= 0 || size.height.0 <= 0 {
             self.path_intermediate_texture = None;
             self.path_intermediate_msaa_texture = None;
+            return;
+        }
+
+        if let Some(prev) = self.path_intermediate_texture.take() {
+            let prev_msaa = self.path_intermediate_msaa_texture.take();
+            let prev_key = (prev.width() as i32, prev.height() as i32);
+            if prev_key == (size.width.0, size.height.0) {
+                self.path_intermediate_texture = Some(prev);
+                self.path_intermediate_msaa_texture = prev_msaa;
+                return;
+            }
+            if self.path_intermediate_cache.len() < 8 {
+                self.path_intermediate_cache.insert(prev_key, (prev, prev_msaa));
+            }
+        }
+
+        if let Some((cached, cached_msaa)) = self.path_intermediate_cache.remove(&(size.width.0, size.height.0)) {
+            self.path_intermediate_texture = Some(cached);
+            self.path_intermediate_msaa_texture = cached_msaa;
             return;
         }
 
@@ -566,7 +587,7 @@ impl MetalRenderer {
             )?;
         }
         self.offscreen_textures
-            .retain(|id, _| used_textures.contains(id));
+            .retain(|id, _| used_textures.contains(id) || scene.retained_offscreens.iter().any(|r| r.0 == *id));
         if path_texture_resized {
             self.update_path_intermediate_textures(viewport_size);
         }
@@ -839,7 +860,7 @@ impl MetalRenderer {
                     command_encoder,
                 ),
                 PrimitiveBatch::TexturedMeshes(range) => {
-                    self.draw_textured_meshes(&scene.textured_meshes[range], viewport_size, command_encoder)
+                    self.draw_textured_meshes(&scene.textured_meshes[range], writer, viewport_size, command_encoder)?;
                 }
                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
             }
@@ -853,77 +874,127 @@ impl MetalRenderer {
     fn draw_textured_meshes(
         &self,
         meshes: &[TexturedMesh],
+        writer: &mut InstanceBufferWriter,
         viewport_size: Size<DevicePixels>,
         command_encoder: &metal::RenderCommandEncoderRef,
-    ) {
+    ) -> Result<()> {
+        if meshes.is_empty() {
+            return Ok(());
+        }
         #[repr(C)]
-        struct Uniforms {
-            columns: [f32; 16],
-            content_mask: [f32; 4],
+        #[derive(Clone, Copy)]
+        struct BatchedMeshVertex {
+            clip: [f32; 4],
+            uv: [f32; 2],
             opacity: f32,
             shade: f32,
-            flags: u32,
-            pad: u32,
+            content_mask: [f32; 4],
         }
-        command_encoder.set_render_pipeline_state(&self.textured_meshes_pipeline_state);
+        struct MeshRun {
+            texture_id: u32,
+            cull_back: bool,
+            index_start: u32,
+            index_count: u32,
+        }
+
+        let total_vertices: usize = meshes.iter().map(|m| m.vertices.len()).sum();
+        let total_indices: usize = meshes.iter().map(|m| m.indices.len()).sum();
+        let mut all_vertices = Vec::with_capacity(total_vertices);
+        let mut all_indices = Vec::with_capacity(total_indices);
+        let mut runs: Vec<MeshRun> = Vec::new();
+
         for mesh in meshes {
-            // A texture that was not painted in this frame draws nothing.
-            let Some(texture) = self.offscreen_textures.get(&mesh.texture.0) else {
+            if !self.offscreen_textures.contains_key(&mesh.texture.0) || mesh.indices.is_empty() {
                 continue;
-            };
-            let options = MTLResourceOptions::StorageModeShared;
-            let vertices = self.device.new_buffer_with_data(
-                mesh.vertices.as_ptr() as *const c_void,
-                mem::size_of_val(mesh.vertices.as_slice()) as u64,
-                options,
-            );
-            let indices = self.device.new_buffer_with_data(
-                mesh.indices.as_ptr() as *const c_void,
-                mem::size_of_val(mesh.indices.as_slice()) as u64,
-                options,
-            );
+            }
+            let cull_back = mesh.flags & TexturedQuad::CULL_BACK != 0;
+            let base_vertex = all_vertices.len() as u32;
+            let t = &mesh.transform;
             let mask = mesh.content_mask.bounds;
-            let uniforms = Uniforms {
-                columns: mesh.transform,
-                content_mask: [mask.origin.x.0, mask.origin.y.0, mask.size.width.0, mask.size.height.0],
-                opacity: mesh.opacity,
-                shade: mesh.shade,
-                flags: mesh.flags,
-                pad: 0,
-            };
-            command_encoder.set_vertex_buffer(0, Some(&vertices), 0);
-            command_encoder.set_vertex_bytes(
-                1,
-                mem::size_of::<Uniforms>() as u64,
-                &uniforms as *const Uniforms as *const _,
-            );
-            command_encoder.set_vertex_bytes(
-                2,
-                mem::size_of_val(&viewport_size) as u64,
-                &viewport_size as *const Size<DevicePixels> as *const _,
-            );
-            command_encoder.set_fragment_bytes(
-                1,
-                mem::size_of::<Uniforms>() as u64,
-                &uniforms as *const Uniforms as *const _,
-            );
-            command_encoder.set_fragment_texture(0, Some(texture));
-            // A front triangle is clockwise on the screen, as Metal's default.
-            command_encoder.set_front_facing_winding(metal::MTLWinding::Clockwise);
-            command_encoder.set_cull_mode(if mesh.flags & TexturedQuad::CULL_BACK != 0 {
-                metal::MTLCullMode::Back
+            let content_mask = [mask.origin.x.0, mask.origin.y.0, mask.size.width.0, mask.size.height.0];
+            let opacity = mesh.opacity;
+            let shade = mesh.shade;
+            for v in mesh.vertices.iter() {
+                let x = v.position[0];
+                let y = v.position[1];
+                let z = v.position[2];
+                all_vertices.push(BatchedMeshVertex {
+                    clip: [
+                        t[0] * x + t[4] * y + t[8] * z + t[12],
+                        t[1] * x + t[5] * y + t[9] * z + t[13],
+                        t[2] * x + t[6] * y + t[10] * z + t[14],
+                        t[3] * x + t[7] * y + t[11] * z + t[15],
+                    ],
+                    uv: v.uv,
+                    opacity,
+                    shade,
+                    content_mask,
+                });
+            }
+            let index_start = all_indices.len() as u32;
+            all_indices.extend(mesh.indices.iter().map(|&i| base_vertex + i));
+            let index_count = mesh.indices.len() as u32;
+
+            if let Some(last) = runs.last_mut().filter(|r| r.texture_id == mesh.texture.0 && r.cull_back == cull_back) {
+                last.index_count += index_count;
             } else {
-                metal::MTLCullMode::None
-            });
+                runs.push(MeshRun {
+                    texture_id: mesh.texture.0,
+                    cull_back,
+                    index_start,
+                    index_count,
+                });
+            }
+        }
+
+        if runs.is_empty() {
+            return Ok(());
+        }
+
+        let vertex_binding = writer.write(&all_vertices)?;
+        let index_binding = writer.write(&all_indices)?;
+
+        command_encoder.set_render_pipeline_state(&self.textured_meshes_pipeline_state);
+        command_encoder.set_vertex_buffer(
+            0,
+            Some(&vertex_binding.buffer),
+            vertex_binding.offset as u64,
+        );
+        command_encoder.set_vertex_bytes(
+            1,
+            mem::size_of_val(&viewport_size) as u64,
+            &viewport_size as *const Size<DevicePixels> as *const _,
+        );
+        // A front triangle is clockwise on the screen, as Metal's default.
+        command_encoder.set_front_facing_winding(metal::MTLWinding::Clockwise);
+
+        let mut last_cull: Option<bool> = None;
+        let mut last_texture: Option<u32> = None;
+        for run in runs {
+            if last_cull != Some(run.cull_back) {
+                command_encoder.set_cull_mode(if run.cull_back {
+                    metal::MTLCullMode::Back
+                } else {
+                    metal::MTLCullMode::None
+                });
+                last_cull = Some(run.cull_back);
+            }
+            if last_texture != Some(run.texture_id) {
+                if let Some(texture) = self.offscreen_textures.get(&run.texture_id) {
+                    command_encoder.set_fragment_texture(0, Some(texture));
+                }
+                last_texture = Some(run.texture_id);
+            }
             command_encoder.draw_indexed_primitives(
                 metal::MTLPrimitiveType::Triangle,
-                mesh.indices.len() as u64,
+                run.index_count as u64,
                 metal::MTLIndexType::UInt32,
-                &indices,
-                0,
+                &index_binding.buffer,
+                index_binding.offset as u64 + run.index_start as u64 * 4,
             );
         }
         command_encoder.set_cull_mode(metal::MTLCullMode::None);
+        Ok(())
     }
 
     fn draw_textured_quads(
