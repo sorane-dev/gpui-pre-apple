@@ -131,6 +131,8 @@ pub struct MetalRenderer {
     textured_meshes_pipeline_state: metal::RenderPipelineState,
     /// The textures of the offscreen passes (by `OffscreenId`), kept from frame to frame while their size is the same.
     offscreen_textures: HashMap<u32, metal::Texture>,
+    /// The graphics memory of each of those textures, recorded for the application (`gpui::gpu_memory`, issue #323); dropped with the texture.
+    offscreen_leases: HashMap<u32, gpui::gpu_memory::Lease>,
     unit_vertices: metal::Buffer,
     #[allow(clippy::arc_with_non_send_sync)]
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
@@ -378,6 +380,7 @@ impl MetalRenderer {
             textured_quads_pipeline_state,
             textured_meshes_pipeline_state,
             offscreen_textures: HashMap::new(),
+            offscreen_leases: HashMap::new(),
             unit_vertices,
             instance_buffer_pool,
             sprite_atlas,
@@ -588,6 +591,8 @@ impl MetalRenderer {
         }
         self.offscreen_textures
             .retain(|id, _| used_textures.contains(id) || scene.retained_offscreens.iter().any(|r| r.0 == *id));
+        let kept = &self.offscreen_textures;
+        self.offscreen_leases.retain(|id, _| kept.contains_key(id));
         if path_texture_resized {
             self.update_path_intermediate_textures(viewport_size);
         }
@@ -768,6 +773,7 @@ impl MetalRenderer {
         descriptor.set_storage_mode(metal::MTLStorageMode::Private);
         let texture = self.device.new_texture(&descriptor);
         self.offscreen_textures.insert(id, texture.clone());
+        self.offscreen_leases.insert(id, gpui::gpu_memory::lease(gpui::gpu_memory::Kind::Offscreen, (width * height * 4) as usize));
         texture
     }
 
