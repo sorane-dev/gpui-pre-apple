@@ -748,9 +748,14 @@ impl From<SubpixelSprite> for Primitive {
 #[expect(missing_docs)]
 pub struct PolychromeSprite {
     pub order: DrawOrder,
-    pub pad: u32,
+    /// Bit 0: the picture is mirrored left-right, bit 1: top-bottom (before the rotation).
+    /// Added in ibisOffice's fork (K0119); this word was padding.
+    pub flip: u32,
     pub grayscale: PaddedBool32,
     pub opacity: f32,
+    /// Clockwise rotation of the sprite about the center of `bounds`, in radians (K0119).
+    pub rotation: f32,
+    pub rotation_pad: u32,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub corner_radii: Corners<ScaledPixels>,

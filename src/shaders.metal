@@ -696,11 +696,34 @@ vertex PolychromeSpriteVertexOutput polychrome_sprite_vertex(
 
   float2 unit_vertex = unit_vertices[unit_vertex_id];
   PolychromeSprite sprite = sprites[sprite_id];
+  // A turned sprite is drawn on a quad one pixel wider on every side, so its edges can be smoothed (ibis K0119).
+  float2 size = float2(sprite.bounds.size.width, sprite.bounds.size.height);
+  float2 origin = float2(sprite.bounds.origin.x, sprite.bounds.origin.y);
+  float2 center = origin + size * 0.5;
+  float2 unit_vertex_wide = unit_vertex;
+  float2 position;
+  if (sprite.rotation != 0.0) {
+    unit_vertex_wide = (unit_vertex * (size + 2.0) - 1.0) / size;
+    float2 local = origin + unit_vertex_wide * size - center;
+    float s = sin(sprite.rotation);
+    float c = cos(sprite.rotation);
+    position = center + float2(local.x * c - local.y * s, local.x * s + local.y * c);
+  } else {
+    position = unit_vertex * size + origin;
+  }
+  float2 viewport = float2((float)viewport_size->width, (float)viewport_size->height);
   float4 device_position =
-      to_device_position(unit_vertex, sprite.bounds, viewport_size);
-  float4 clip_distance = distance_from_clip_rect(unit_vertex, sprite.bounds,
-                                                 sprite.content_mask.bounds);
-  float2 tile_position = to_tile_position(unit_vertex, sprite.tile, atlas_size);
+      float4(position / viewport * float2(2., -2.) + float2(-1., 1.), 0., 1.);
+  Bounds_ScaledPixels mask = sprite.content_mask.bounds;
+  float2 mask_origin = float2(mask.origin.x, mask.origin.y);
+  float2 mask_size = float2(mask.size.width, mask.size.height);
+  float2 tl = position - mask_origin;
+  float2 br = mask_origin + mask_size - position;
+  float4 clip_distance = float4(tl.x, br.x, tl.y, br.y);
+  float2 unit_tile = unit_vertex_wide;
+  if ((sprite.flip & 1u) != 0u) { unit_tile.x = 1.0 - unit_tile.x; }
+  if ((sprite.flip & 2u) != 0u) { unit_tile.y = 1.0 - unit_tile.y; }
+  float2 tile_position = to_tile_position(unit_tile, sprite.tile, atlas_size);
   return PolychromeSpriteVertexOutput{
       device_position,
       tile_position,
@@ -717,8 +740,17 @@ fragment float4 polychrome_sprite_fragment(
                                           min_filter::linear);
   float4 sample =
       atlas_texture.sample(atlas_texture_sampler, input.tile_position);
+  float2 pixel = input.position.xy;
+  if (sprite.rotation != 0.0) {
+    float2 size = float2(sprite.bounds.size.width, sprite.bounds.size.height);
+    float2 center = float2(sprite.bounds.origin.x, sprite.bounds.origin.y) + size * 0.5;
+    float2 local = pixel - center;
+    float s = sin(-sprite.rotation);
+    float c = cos(-sprite.rotation);
+    pixel = center + float2(local.x * c - local.y * s, local.x * s + local.y * c);
+  }
   float distance =
-      quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
+      quad_sdf(pixel, sprite.bounds, sprite.corner_radii);
 
   float4 color = sample;
   if (sprite.grayscale) {
