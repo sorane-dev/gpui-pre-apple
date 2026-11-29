@@ -768,6 +768,9 @@ pub struct PolychromeSprite {
     /// The outline a picture is cut to: where its points start in the shape table (`Scene::shape_table`) and how many there are; 0 points: none (K0119 B).
     pub shape_start: u32,
     pub shape_count: u32,
+    /// A soft edge (K0119): where the opacity is half, and the spread of the rise, inside the edge, in pixels (0, 0: none): opacity = Phi((depth - soft_shift) / soft_sigma).
+    pub soft_shift: f32,
+    pub soft_sigma: f32,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub corner_radii: Corners<ScaledPixels>,

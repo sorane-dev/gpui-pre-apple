@@ -732,6 +732,14 @@ vertex PolychromeSpriteVertexOutput polychrome_sprite_vertex(
       {clip_distance.x, clip_distance.y, clip_distance.z, clip_distance.w}};
 }
 
+// The normal distribution's cumulative function (the error function by Abramowitz and Stegun 7.1.26, within 1.5e-7).
+float soft_phi(float z) {
+  float x = fabs(z) * 0.70710678;
+  float t = 1.0 / (1.0 + 0.3275911 * x);
+  float erf_x = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-x * x);
+  return 0.5 * (1.0 + (z < 0.0 ? -erf_x : erf_x));
+}
+
 // The color transform of a picture: a kind and its coefficients (ibis K0119 stage 3). A new transform is a new case here.
 float4 apply_color_transform(uint kind, thread const float *color_params, float4 sample) {
   if (kind == 1u) {
@@ -843,6 +851,21 @@ fragment float4 polychrome_sprite_fragment(
     distance = (len - 1.0) / max(length(grad), 1e-6);
   }
 
+  float soft_alpha = 1.0;
+  if (sprite.soft_sigma > 0.0) {
+    // A soft edge: the opacity rises as the error function of the way inside the edge ((depth - shift) / sigma); a plain rectangle is the product of its two sides' rises
+    // (the corner is that product), any other shape (the cut, the ellipse, rounded corners) the rise of the distance to its edge.
+    bool plain = sprite.shape_count == 0u && (sprite.flip & 4u) == 0u && sprite.corner_radii.top_left == 0.0 && sprite.corner_radii.top_right == 0.0
+        && sprite.corner_radii.bottom_left == 0.0 && sprite.corner_radii.bottom_right == 0.0;
+    if (plain) {
+      float2 half_size = float2(sprite.bounds.size.width, sprite.bounds.size.height) * 0.5;
+      float2 depth = half_size - abs(pixel - (float2(sprite.bounds.origin.x, sprite.bounds.origin.y) + half_size));
+      soft_alpha = soft_phi((depth.x - sprite.soft_shift) / sprite.soft_sigma) * soft_phi((depth.y - sprite.soft_shift) / sprite.soft_sigma);
+    } else {
+      soft_alpha = soft_phi((-distance - sprite.soft_shift) / sprite.soft_sigma);
+    }
+  }
+
   float4 color = sample;
   if (sprite.grayscale) {
     float grayscale = 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
@@ -851,7 +874,7 @@ fragment float4 polychrome_sprite_fragment(
     color.b = grayscale;
   }
   color = apply_color_transform(sprite.color_kind, sprite.color_params, color);
-  color.a *= sprite.opacity * saturate(0.5 - distance);
+  color.a *= sprite.opacity * saturate(0.5 - distance) * soft_alpha;
   return color;
 }
 
