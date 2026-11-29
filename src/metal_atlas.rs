@@ -244,7 +244,9 @@ impl MetalAtlasTexture {
         self.live_atlas_keys += 1;
         // The region the tile takes is the graphics memory recorded (a picture's own texture: the picture's bytes).
         let bytes = size.width.0.max(0) as usize * size.height.0.max(0) as usize * self.bytes_per_pixel() as usize;
-        self.leases.insert(tile.tile_id.0, gpui::gpu_memory::lease(gpui::gpu_memory::Kind::Atlas, bytes));
+        // Modified by ibis inc. (ibisOffice #323 A01): a picture's own texture is recorded apart (`Dedicated`) from the tiles of an atlas texture (`Atlas`).
+        let kind = if self.dedicated { gpui::gpu_memory::Kind::Dedicated } else { gpui::gpu_memory::Kind::Atlas };
+        self.leases.insert(tile.tile_id.0, gpui::gpu_memory::lease(kind, bytes));
         Some(tile)
     }
 
