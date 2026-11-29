@@ -1002,7 +1002,8 @@ struct TexturedMeshVertexOutput {
   float2 texture_position;
   float4 content_mask [[flat]];
   float opacity [[flat]];
-  float shade [[flat]];
+  // Smooth across the triangle: each vertex has its own (the mesh's times the vertex's, #88).
+  float shade;
 };
 
 vertex TexturedMeshVertexOutput textured_mesh_vertex(

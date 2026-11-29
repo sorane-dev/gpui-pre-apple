@@ -933,7 +933,7 @@ impl MetalRenderer {
                     ],
                     uv: v.uv,
                     opacity,
-                    shade,
+                    shade: shade * v.shade,
                     content_mask,
                 });
             }
