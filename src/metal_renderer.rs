@@ -252,6 +252,14 @@ impl MetalRenderer {
         // https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf
         let max_texture_size = if is_apple_gpu && !device.supports_family(MTLGPUFamily::Apple3) { 8192 } else { 16384 };
         gpui::gpu_memory::set_max_texture_size(max_texture_size);
+        // Modified by ibis inc. (ibisOffice #323 X103): the system's recommended graphics memory, and a way to ask the driver what it has allocated (to check the application's count).
+        gpui::gpu_memory::set_budget(device.recommended_max_working_set_size() as usize);
+        {
+            static DEVICE: std::sync::OnceLock<std::sync::Mutex<metal::Device>> = std::sync::OnceLock::new();
+            if DEVICE.set(std::sync::Mutex::new(device.clone())).is_ok() {
+                gpui::gpu_memory::set_driver_probe(|| DEVICE.get().map_or(0, |d| d.lock().map_or(0, |d| d.current_allocated_size() as usize)));
+            }
+        }
 
         let unit_vertices = [
             to_float2_bits(point(0., 0.)),
