@@ -733,7 +733,7 @@ vertex PolychromeSpriteVertexOutput polychrome_sprite_vertex(
 }
 
 // The color transform of a picture: a kind and its coefficients (ibis K0119 stage 3). A new transform is a new case here.
-float4 apply_color_transform(uint kind, constant float *color_params, float4 sample) {
+float4 apply_color_transform(uint kind, thread const float *color_params, float4 sample) {
   if (kind == 1u) {
     // A 3 x 3 matrix (rows) and an offset; the colors are premultiplied by the alpha, so the offset is too.
     float3 rgb = sample.rgb;
