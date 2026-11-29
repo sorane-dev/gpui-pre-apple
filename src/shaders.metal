@@ -754,8 +754,14 @@ fragment float4 polychrome_sprite_fragment(
   PolychromeSprite sprite = sprites[input.sprite_id];
   constexpr sampler atlas_texture_sampler(mag_filter::linear,
                                           min_filter::linear);
+  // Not outside the tile's own texels (half a texel in): a picture enlarged, or a turned one's edge, does not take the neighbouring tile's colors (ibis K0119).
+  float2 atlas_size = float2((float)atlas_texture.get_width(), (float)atlas_texture.get_height());
+  float2 tile_origin = float2(sprite.tile.bounds.origin.x, sprite.tile.bounds.origin.y);
+  float2 tile_extent = float2(sprite.tile.bounds.size.width, sprite.tile.bounds.size.height);
+  float2 tile_min = (tile_origin + 0.5) / atlas_size;
+  float2 tile_max = (tile_origin + tile_extent - 0.5) / atlas_size;
   float4 sample =
-      atlas_texture.sample(atlas_texture_sampler, input.tile_position);
+      atlas_texture.sample(atlas_texture_sampler, clamp(input.tile_position, tile_min, max(tile_min, tile_max)));
   float2 pixel = input.position.xy;
   if (sprite.rotation != 0.0) {
     float2 size = float2(sprite.bounds.size.width, sprite.bounds.size.height);
