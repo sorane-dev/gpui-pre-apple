@@ -1,3 +1,5 @@
+// Modified by ibis inc. (ibisOffice K0120): a picture wider or taller than 128 px has a texture of its own, of its own size, freed when the picture goes;
+// the graphics memory of the atlas is recorded by the region each tile takes, not by the whole texture.
 use anyhow::{Context as _, Result};
 use derive_more::{Deref, DerefMut};
 use etagere::BucketedAtlasAllocator;
@@ -10,6 +12,13 @@ use parking_lot::Mutex;
 use std::borrow::Cow;
 
 pub struct MetalAtlas(Mutex<AtlasState<MetalAtlasTextures>>);
+
+/// Pictures wider or taller than this many pixels have a texture of their own (K0120); smaller ones, glyphs and icons share the atlas.
+const DEDICATED_ABOVE: i32 = 128;
+
+fn is_dedicated(kind: AtlasTextureKind, size: Size<DevicePixels>) -> bool {
+    kind == AtlasTextureKind::Polychrome && (size.width.0 > DEDICATED_ABOVE || size.height.0 > DEDICATED_ABOVE)
+}
 
 impl MetalAtlas {
     pub(crate) fn new(device: Device, is_apple_gpu: bool) -> Self {
@@ -79,6 +88,7 @@ impl AtlasBackend for MetalAtlasTextures {
 
         if let Some(mut texture) = texture_slot.take() {
             texture.allocator.deallocate(tile.tile_id.into());
+            texture.leases.remove(&tile.tile_id.0);
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
                 textures.free_list.push(id.index as usize);
@@ -95,7 +105,9 @@ impl MetalAtlasTextures {
         size: Size<DevicePixels>,
         texture_kind: AtlasTextureKind,
     ) -> Option<AtlasTile> {
-        {
+        // A picture of its own texture is not put in a texture that is shared (K0120).
+        let dedicated = is_dedicated(texture_kind, size);
+        if !dedicated {
             let textures = match texture_kind {
                 AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
                 AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
@@ -111,7 +123,7 @@ impl MetalAtlasTextures {
             }
         }
 
-        let texture = self.push_texture(size, texture_kind);
+        let texture = self.push_texture(size, texture_kind, dedicated);
         texture.allocate(size)
     }
 
@@ -119,6 +131,7 @@ impl MetalAtlasTextures {
         &mut self,
         min_size: Size<DevicePixels>,
         kind: AtlasTextureKind,
+        dedicated: bool,
     ) -> &mut MetalAtlasTexture {
         const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
             width: DevicePixels(1024),
@@ -129,7 +142,8 @@ impl MetalAtlasTextures {
             width: DevicePixels(16384),
             height: DevicePixels(16384),
         };
-        let size = min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE);
+        // A shared texture is at least 1024 x 1024; a picture's own is the picture's size, as it is (K0120).
+        let size = if dedicated { min_size.min(&MAX_ATLAS_SIZE) } else { min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE) };
         let texture_descriptor = metal::TextureDescriptor::new();
         texture_descriptor.set_width(size.width.into());
         texture_descriptor.set_height(size.height.into());
@@ -173,6 +187,8 @@ impl MetalAtlasTextures {
             allocator: etagere::BucketedAtlasAllocator::new(size_to_etagere(size)),
             metal_texture: AssertSend(metal_texture),
             live_atlas_keys: 0,
+            dedicated,
+            leases: std::collections::HashMap::new(),
         };
 
         if let Some(ix) = index {
@@ -202,10 +218,19 @@ struct MetalAtlasTexture {
     allocator: BucketedAtlasAllocator,
     metal_texture: AssertSend<metal::Texture>,
     live_atlas_keys: u32,
+    /// A picture's own texture (K0120): the size of the picture, it holds that one picture and no other, and it is freed with it.
+    dedicated: bool,
+    /// The graphics memory each tile takes (its region: width x height x the bytes of a pixel), recorded for the application (issue #323, K0120), by the tile's id.
+    leases: std::collections::HashMap<u32, gpui::gpu_memory::Lease>,
 }
+
 
 impl MetalAtlasTexture {
     fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
+        // A picture's own texture holds the one picture.
+        if self.dedicated && self.live_atlas_keys > 0 {
+            return None;
+        }
         let allocation = self.allocator.allocate(size_to_etagere(size))?;
         let tile = AtlasTile {
             texture_id: self.id,
@@ -217,6 +242,9 @@ impl MetalAtlasTexture {
             padding: 0,
         };
         self.live_atlas_keys += 1;
+        // The region the tile takes is the graphics memory recorded (a picture's own texture: the picture's bytes).
+        let bytes = size.width.0.max(0) as usize * size.height.0.max(0) as usize * self.bytes_per_pixel() as usize;
+        self.leases.insert(tile.tile_id.0, gpui::gpu_memory::lease(gpui::gpu_memory::Kind::Atlas, bytes));
         Some(tile)
     }
 
