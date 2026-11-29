@@ -723,6 +723,7 @@ vertex PolychromeSpriteVertexOutput polychrome_sprite_vertex(
   float2 unit_tile = unit_vertex_wide;
   if ((sprite.flip & 1u) != 0u) { unit_tile.x = 1.0 - unit_tile.x; }
   if ((sprite.flip & 2u) != 0u) { unit_tile.y = 1.0 - unit_tile.y; }
+  unit_tile = float2(sprite.uv_left, sprite.uv_top) + unit_tile * float2(sprite.uv_width, sprite.uv_height);
   float2 tile_position = to_tile_position(unit_tile, sprite.tile, atlas_size);
   return PolychromeSpriteVertexOutput{
       device_position,

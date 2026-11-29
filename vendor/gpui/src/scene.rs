@@ -756,6 +756,11 @@ pub struct PolychromeSprite {
     /// Clockwise rotation of the sprite about the center of `bounds`, in radians (K0119).
     pub rotation: f32,
     pub rotation_pad: u32,
+    /// The part of the tile that is drawn, in 0..1 of the tile: left, top, width, height (K0119 stage 2; the tile is whole, not cut).
+    pub uv_left: f32,
+    pub uv_top: f32,
+    pub uv_width: f32,
+    pub uv_height: f32,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub corner_radii: Corners<ScaledPixels>,
