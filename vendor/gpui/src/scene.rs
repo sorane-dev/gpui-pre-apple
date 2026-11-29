@@ -761,6 +761,10 @@ pub struct PolychromeSprite {
     pub uv_top: f32,
     pub uv_width: f32,
     pub uv_height: f32,
+    /// The kind of color transform put on the sample (`ColorTransform::kind`: 0 none) and its coefficients (K0119 stage 3).
+    pub color_kind: u32,
+    pub color_params: [f32; 12],
+    pub color_pad: u32,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub corner_radii: Corners<ScaledPixels>,

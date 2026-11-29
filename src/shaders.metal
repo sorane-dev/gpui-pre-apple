@@ -732,6 +732,21 @@ vertex PolychromeSpriteVertexOutput polychrome_sprite_vertex(
       {clip_distance.x, clip_distance.y, clip_distance.z, clip_distance.w}};
 }
 
+// The color transform of a picture: a kind and its coefficients (ibis K0119 stage 3). A new transform is a new case here.
+float4 apply_color_transform(uint kind, constant float *color_params, float4 sample) {
+  if (kind == 1u) {
+    // A 3 x 3 matrix (rows) and an offset; the colors are premultiplied by the alpha, so the offset is too.
+    float3 rgb = sample.rgb;
+    float3 out_rgb = float3(
+        color_params[0] * rgb.x + color_params[1] * rgb.y + color_params[2] * rgb.z,
+        color_params[3] * rgb.x + color_params[4] * rgb.y + color_params[5] * rgb.z,
+        color_params[6] * rgb.x + color_params[7] * rgb.y + color_params[8] * rgb.z);
+    out_rgb += float3(color_params[9], color_params[10], color_params[11]) * sample.a;
+    return float4(clamp(out_rgb, 0.0, sample.a), sample.a);
+  }
+  return sample;
+}
+
 fragment float4 polychrome_sprite_fragment(
     PolychromeSpriteFragmentInput input [[stage_in]],
     constant PolychromeSprite *sprites [[buffer(SpriteInputIndex_Sprites)]],
@@ -760,6 +775,7 @@ fragment float4 polychrome_sprite_fragment(
     color.g = grayscale;
     color.b = grayscale;
   }
+  color = apply_color_transform(sprite.color_kind, sprite.color_params, color);
   color.a *= sprite.opacity * saturate(0.5 - distance);
   return color;
 }
