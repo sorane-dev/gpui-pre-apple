@@ -765,6 +765,9 @@ pub struct PolychromeSprite {
     pub color_kind: u32,
     pub color_params: [f32; 12],
     pub color_pad: u32,
+    /// The outline a picture is cut to: where its points start in the shape table (`Scene::shape_table`) and how many there are; 0 points: none (K0119 B).
+    pub shape_start: u32,
+    pub shape_count: u32,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub corner_radii: Corners<ScaledPixels>,

@@ -134,6 +134,8 @@ pub struct MetalRenderer {
     /// The graphics memory of each of those textures, recorded for the application (`gpui::gpu_memory`, issue #323); dropped with the texture.
     offscreen_leases: HashMap<u32, gpui::gpu_memory::Lease>,
     unit_vertices: metal::Buffer,
+    /// The points of the outlines pictures are cut to (`gpui::ShapeTable`, K0119 B), and the version of the table they are of.
+    shape_points: (u64, Option<metal::Buffer>),
     #[allow(clippy::arc_with_non_send_sync)]
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     sprite_atlas: Arc<MetalAtlas>,
@@ -390,6 +392,7 @@ impl MetalRenderer {
             offscreen_textures: HashMap::new(),
             offscreen_leases: HashMap::new(),
             unit_vertices,
+            shape_points: (u64::MAX, None),
             instance_buffer_pool,
             sprite_atlas,
             core_video_texture_cache,
@@ -508,7 +511,24 @@ impl MetalRenderer {
         // nothing to do
     }
 
+    /// Make the buffer of the outlines' points of the scene's table when the table changed.
+    fn update_shape_points(&mut self, scene: &Scene) {
+        let (version, points) = scene.shape_table.points();
+        if self.shape_points.0 == version && self.shape_points.1.is_some() {
+            return;
+        }
+        let placeholder = [[0.0f32; 4]; 1];
+        let data: &[[f32; 4]] = if points.is_empty() { &placeholder } else { &points };
+        let buffer = self.device.new_buffer_with_data(
+            data.as_ptr() as *const _,
+            mem::size_of_val(data) as u64,
+            MTLResourceOptions::StorageModeShared,
+        );
+        self.shape_points = (version, Some(buffer));
+    }
+
     pub fn draw(&mut self, scene: &Scene) {
+        self.update_shape_points(scene);
         let layer = match &self.layer {
             Some(l) => l.clone(),
             None => {
@@ -684,6 +704,7 @@ impl MetalRenderer {
         if size.width.0 <= 0 || size.height.0 <= 0 {
             anyhow::bail!("Invalid size for render_scene_to_image: {:?}", size);
         }
+        self.update_shape_points(scene);
 
         // Headless callers do not have a Cocoa event-loop pool to release
         // autoreleased command buffers and render-pass descriptors.
@@ -1418,6 +1439,7 @@ impl MetalRenderer {
             Some(&instance_bindings.polychrome_sprites.buffer),
             instance_bindings.polychrome_sprites.offset as u64,
         );
+        command_encoder.set_fragment_buffer(SpriteInputIndex::ShapePoints as u64, self.shape_points.1.as_deref(), 0);
         command_encoder.set_fragment_texture(SpriteInputIndex::AtlasTexture as u64, Some(&texture));
 
         command_encoder.draw_primitives_instanced_base_instance(
@@ -1912,6 +1934,7 @@ enum SpriteInputIndex {
     ViewportSize = 2,
     AtlasTextureSize = 3,
     AtlasTexture = 4,
+    ShapePoints = 5,
 }
 
 #[repr(C)]

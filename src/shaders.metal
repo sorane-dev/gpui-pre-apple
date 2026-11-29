@@ -756,6 +756,7 @@ float4 apply_color_transform(uint kind, thread const float *color_params, float4
 fragment float4 polychrome_sprite_fragment(
     PolychromeSpriteFragmentInput input [[stage_in]],
     constant PolychromeSprite *sprites [[buffer(SpriteInputIndex_Sprites)]],
+    constant float4 *shape_points [[buffer(SpriteInputIndex_ShapePoints)]],
     texture2d<float> atlas_texture [[texture(SpriteInputIndex_AtlasTexture)]]) {
   PolychromeSprite sprite = sprites[input.sprite_id];
   constexpr sampler atlas_texture_sampler(mag_filter::linear,
@@ -779,7 +780,30 @@ fragment float4 polychrome_sprite_fragment(
   }
   float distance =
       quad_sdf(pixel, sprite.bounds, sprite.corner_radii);
-  if ((sprite.flip & 4u) != 0u) {
+  if (sprite.shape_count > 0u) {
+    // Cut to an outline (contours of points in 0..1 of the frame, each closed by its last point joined to its first; the even-odd rule): the distance to the nearest
+    // edge, negative inside, in pixels. (A point of the table is the first of its contour when its third number is 1: no edge joins it to the one before it.)
+    float2 origin = float2(sprite.bounds.origin.x, sprite.bounds.origin.y);
+    float2 size = float2(sprite.bounds.size.width, sprite.bounds.size.height);
+    float2 p = pixel;
+    float d = 1e20;
+    float s = 1.0;
+    float2 a = origin + shape_points[sprite.shape_start].xy * size;
+    for (uint i = 1u; i < sprite.shape_count; i++) {
+      float4 next = shape_points[sprite.shape_start + i];
+      float2 b = origin + next.xy * size;
+      if (next.z < 0.5) {
+        float2 e = b - a;
+        float2 w = p - a;
+        float2 q = w - e * clamp(dot(w, e) / max(dot(e, e), 1e-12), 0.0, 1.0);
+        d = min(d, dot(q, q));
+        bool3 c = bool3(p.y >= a.y, p.y < b.y, e.x * w.y > e.y * w.x);
+        if (all(c) || all(!c)) { s = -s; }
+      }
+      a = b;
+    }
+    distance = s * sqrt(d);
+  } else if ((sprite.flip & 4u) != 0u) {
     // Cut to the ellipse inscribed in the bounds: the distance to it, to the first order (f / |grad f| for f the ellipse's equation minus 1).
     float2 half_size = float2(sprite.bounds.size.width, sprite.bounds.size.height) * 0.5;
     float2 q = (pixel - (float2(sprite.bounds.origin.x, sprite.bounds.origin.y) + half_size)) / half_size;
