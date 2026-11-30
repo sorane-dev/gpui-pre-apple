@@ -763,7 +763,7 @@ pub struct PolychromeSprite {
     pub uv_height: f32,
     /// The kind of color transform put on the sample (`ColorTransform::kind`: 0 none) and its coefficients (K0119 stage 3).
     pub color_kind: u32,
-    pub color_params: [f32; 12],
+    pub color_params: [f32; 16],
     pub color_pad: u32,
     /// The outline a picture is cut to: where its points start in the shape table (`Scene::shape_table`) and how many there are; 0 points: none (K0119 B).
     pub shape_start: u32,

@@ -774,6 +774,17 @@ float4 apply_color_transform(uint kind, thread const float *color_params, float4
     float3 paper = float3(color_params[2], color_params[3], color_params[4]);
     return float4(lift + (1.0 - lift) * paper * (1.0 - ink) * (1.0 - k), sample.a);
   }
+  if (kind == 5u) {
+    // A matrix (as kind 1) and an opacity from the color the pixel had before it (params 12..15: red, green, blue weights and a constant, kept between 0 and 1, multiply the alpha).
+    float3 rgb = sample.rgb;
+    float3 out_rgb = float3(
+        color_params[0] * rgb.x + color_params[1] * rgb.y + color_params[2] * rgb.z,
+        color_params[3] * rgb.x + color_params[4] * rgb.y + color_params[5] * rgb.z,
+        color_params[6] * rgb.x + color_params[7] * rgb.y + color_params[8] * rgb.z);
+    out_rgb += float3(color_params[9], color_params[10], color_params[11]);
+    float m = saturate(color_params[12] * rgb.x + color_params[13] * rgb.y + color_params[14] * rgb.z + color_params[15]);
+    return float4(clamp(out_rgb, 0.0, 1.0), sample.a * m);
+  }
   if (kind == 4u) {
     // A color changed into another (see `ColorTransform::color_change`): the nearer to the color (params 0..2), the more of the other (3..5); the same blend as the SVG filter this replaces.
     float3 nearness = min(abs(sample.rgb - float3(color_params[0], color_params[1], color_params[2])) * color_params[6], 1.0);
