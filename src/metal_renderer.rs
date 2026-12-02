@@ -1,4 +1,6 @@
 // Modified by ibis inc. for ibisOffice (2026-11-08): offscreen passes and textured quads (a texture drawn through a 4x4 transform).
+// Modified by ibis inc. for ibisOffice (2026-12-03): `#![allow(deprecated)]` for the `cocoa` crate's deprecated types (moving to objc2 is a rewrite of the layer set-up: a task of its own).
+#![allow(deprecated)]
 use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block::ConcreteBlock;
